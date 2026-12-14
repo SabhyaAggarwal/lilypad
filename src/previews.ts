@@ -317,7 +317,11 @@ export async function removePreview(repo: string, number: number, reason: string
   audit("preview removed", p.key, reason);
   try {
     const token = await serviceToken(p.installationId);
-    await ghDeploymentStatus(token, p.repo, p.ghDeploymentId, "inactive", p);
+    // Every deployment this PR ever had, including builds a later push replaced.
+    const env = encodeURIComponent(`preview/pr-${p.number}`);
+    const all = ((await gh(token, "GET", `/repos/${p.repo}/deployments?environment=${env}&per_page=100`).catch(() => [])) ?? []) as { id: number }[];
+    const ids = new Set([p.ghDeploymentId, ...all.map((d) => d.id)].filter(Boolean));
+    for (const id of ids) await ghDeploymentStatus(token, p.repo, id as number, "inactive", p).catch(() => {});
     await upsertComment(token, p.repo, p.number, commentBody(p, reason));
   } catch (e) {
     log("removal comment failed", (e as Error).message);
