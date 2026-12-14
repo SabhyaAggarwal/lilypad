@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { config } from "./config.ts";
-import { audit, getCredentials, getPreview, listPreviews, now, previewKey, savePreview, type Preview } from "./db.ts";
+import { audit, getCredentials, getPreview, lastActive, listPreviews, now, previewKey, savePreview, touch, type Preview } from "./db.ts";
 import { gh, GitHubError, serviceToken } from "./github.ts";
 import { currentToken, orchard, OrchardError, RENEW_COMMAND, tokenDaysLeft } from "./orchard.ts";
 
@@ -136,8 +136,10 @@ async function upsertComment(token: string, repo: string, number: number, body: 
   await gh(token, "POST", `/repos/${repo}/issues/${number}/comments`, { body: full });
 }
 
+export const wakeUrl = (host: string) => `${config.publicUrl}/p/${host}`;
+
 function commentBody(p: Preview, extra?: string): string {
-  const url = `https://${p.host}`;
+  const url = p.status === "ready" || p.status === "sleeping" || p.status === "waking" ? wakeUrl(p.host) : `https://${p.host}`;
   const sha = p.headSha.slice(0, 7);
   const logs = p.deploymentId ? `${config.orchardDashboard}/deployments/${p.deploymentId}` : null;
   const row = (status: string) =>
@@ -146,7 +148,10 @@ function commentBody(p: Preview, extra?: string): string {
     case "building":
       return `### 🪷 ${config.appName} preview\n\n${row("🔨 Building")}\n\nThe preview URL will start working when the build finishes.${extra ? `\n\n${extra}` : ""}`;
     case "ready":
-      return `### 🪷 ${config.appName} preview\n\n${row("✅ Ready")}\n\n**[Open the preview →](${url})**\n\nIt's rebuilt on every push and removed when this PR is closed or merged.`;
+    case "waking":
+      return `### 🪷 ${config.appName} preview\n\n${row("✅ Ready")}\n\n**[Open the preview →](${url})**\n\nIt's rebuilt on every push and removed when this PR is closed or merged. To save resources it sleeps after ${config.sleepAfterMinutes} minutes without visits; this link wakes it up in a few seconds.`;
+    case "sleeping":
+      return `### 🪷 ${config.appName} preview\n\n${row("💤 Sleeping")}\n\n**[Wake and open the preview →](${url})**\n\nIt went to sleep after ${config.sleepAfterMinutes} minutes without visits and takes a few seconds to wake up.`;
     case "failed":
       return `### 🪷 ${config.appName} preview\n\n${row("❌ Failed")}\n\n${p.detail ?? "The build failed."}${logs ? ` Build logs are in Orchard (repo owners only).` : ""} Push a fix to try again.`;
     case "removed":
@@ -209,7 +214,7 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
 
   if (!existing?.deploymentId || existing.status === "removed") {
     const owner = repo.split("/")[0].toLowerCase();
-    const mine = listPreviews(["building", "ready", "failed"]).filter((p) => p.deploymentId && p.repo.split("/")[0] === owner);
+    const mine = listPreviews(["building", "ready", "failed", "sleeping", "waking"]).filter((p) => p.deploymentId && p.repo.split("/")[0] === owner);
     if (mine.length >= config.maxPreviewsPerAccount) {
       await upsertComment(token, repo, number, `### 🪷 ${config.appName} preview\n\nSkipped: this account already has ${config.maxPreviewsPerAccount} live previews (${mine.map((p) => `${p.repo}#${p.number}`).join(", ")}). Close one of those PRs, then push to this one.`);
       audit("account preview limit reached", previewKey(repo, number));
@@ -256,8 +261,8 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
         branch: p.branch,
         port: settings.port,
         replicas: 1,
-        cpuRequestMilli: 50,
-        memoryRequestBytes: 256 * 1024 * 1024,
+        cpuRequestMilli: config.previewCpuMilli,
+        memoryRequestBytes: config.previewMemoryMiB * 1024 * 1024,
         ...settings.body,
       });
       p.deploymentId = dep.id;
@@ -272,6 +277,7 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
       if (existing && existing.branch !== p.branch) {
         await orchard("PUT", `/deployments/${p.deploymentId}/github-repo`, { repoUrl: repo, branch: p.branch }).catch(() => {});
       }
+      if (existing?.status === "sleeping") await orchard("POST", `/deployments/${p.deploymentId}/start`).catch(() => {});
       await orchard("POST", `/deployments/${p.deploymentId}/rebuild`);
       audit("preview rebuild", p.key, p.headSha.slice(0, 7));
     }
@@ -287,6 +293,7 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
   if (existing?.ghDeploymentId) await ghDeploymentStatus(token, repo, existing.ghDeploymentId, "inactive", p);
   p.ghDeploymentId = await ghDeploymentStart(token, p);
   savePreview(p);
+  touch(p.key);
   await upsertComment(token, repo, number, commentBody(p));
   return "building";
 }
@@ -364,7 +371,7 @@ export async function checkBuilding() {
 // Remove previews whose PR closed while we weren't listening, and previews
 // with no push for PREVIEW_TTL_DAYS.
 export async function reconcileClosed() {
-  for (const p of listPreviews(["building", "ready", "failed"])) {
+  for (const p of listPreviews(["building", "ready", "failed", "sleeping", "waking"])) {
     if (p.deploymentId && now() - p.buildRequestedAt > config.previewTtlDays * 86400) {
       await removePreview(p.repo, p.number, `This preview was removed after ${config.previewTtlDays} days without a push. Push to the PR to bring it back.`);
       continue;
@@ -400,4 +407,63 @@ export async function handlePullRequest(payload: any): Promise<string> {
     default:
       return "ignored action";
   }
+}
+
+// ---------- sleeping and waking ----------
+// Any request in the window (Traefik's request rate for the preview) counts as use.
+async function recentlyUsed(deploymentId: string, sinceMs: number): Promise<boolean> {
+  try {
+    const m = await orchard<{ requestRate?: { x: number; y: number }[] }>("GET", `/observe/deployments/${deploymentId}/http-metrics`);
+    return (m.requestRate ?? []).some((pt) => pt.x >= sinceMs && pt.y > 0);
+  } catch {
+    return true; // can't tell: leave it running
+  }
+}
+
+export async function sleepIdle() {
+  const cutoff = now() - config.sleepAfterMinutes * 60;
+  for (const p of listPreviews(["ready"])) {
+    if (!p.deploymentId || lastActive(p.key) > cutoff) continue;
+    if (await recentlyUsed(p.deploymentId, cutoff * 1000)) {
+      touch(p.key);
+      continue;
+    }
+    try {
+      await orchard("POST", `/deployments/${p.deploymentId}/stop`);
+      p.status = "sleeping";
+      savePreview(p);
+      audit("preview sleeping", p.key);
+      const token = await serviceToken(p.installationId);
+      await upsertComment(token, p.repo, p.number, commentBody(p));
+    } catch (e) {
+      log("sleep failed", p.key, (e as Error).message);
+    }
+  }
+}
+
+// Called when someone opens the preview link. Returns where to send them.
+export async function wake(host: string): Promise<{ state: "ready" | "waking" | "gone" | "building" | "failed"; url: string }> {
+  const { getPreviewByHost } = await import("./db.ts");
+  const p = getPreviewByHost(host);
+  const url = `https://${host}`;
+  if (!p || p.status === "removed" || !p.deploymentId) return { state: "gone", url };
+  touch(p.key);
+  if (p.status === "ready") return { state: "ready", url };
+  if (p.status === "building" || p.status === "failed") return { state: p.status, url };
+  if (p.status === "sleeping") {
+    await orchard("POST", `/deployments/${p.deploymentId}/start`);
+    p.status = "waking";
+    savePreview(p);
+    audit("preview waking", p.key);
+  }
+  // waking: ready once the app answers
+  const d = await orchard("GET", `/deployments/${p.deploymentId}`).catch(() => null);
+  if (d?.status === "running" && (await urlResponds(host))) {
+    p.status = "ready";
+    savePreview(p);
+    const token = await serviceToken(p.installationId).catch(() => null);
+    if (token) await upsertComment(token, p.repo, p.number, commentBody(p)).catch(() => {});
+    return { state: "ready", url };
+  }
+  return { state: "waking", url };
 }

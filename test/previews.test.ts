@@ -116,7 +116,7 @@ test("a finished build marks the preview ready and updates the same comment", as
   assert.equal(db.getPreview("Owner/App", 2)!.status, "ready");
   assert.equal(comments.length, 1);
   assert.match(comments[0].body, /Ready/);
-  assert.match(comments[0].body, /https:\/\/2-owner-app\.preview\.sabhya\.me/);
+  assert.match(comments[0].body, /\/p\/2-owner-app\.preview\.sabhya\.me/);
   assert.ok(calls.some((c) => c.url.endsWith("/deployments/99/statuses") && c.body.state === "success"));
 });
 
@@ -187,4 +187,35 @@ test("blocked accounts are never allowed, '*' allows the rest", async () => {
   (config as any).blockedAccounts = ["evil"];
   assert.equal(accountAllowed("anyone"), true);
   assert.equal(accountAllowed("Evil"), false);
+});
+
+test("idle previews go to sleep and wake up when the link is opened", async () => {
+  const realFetch = globalThis.fetch;
+  const prevFetch = globalThis.fetch;
+  // reopen a fresh preview for this test
+  calls = [];
+  const repoP = { action: "opened", repository: { full_name: "Sleep/Repo" }, installation: { id: 5 }, pull_request: { number: 9, state: "open", head: { ref: "f", sha: "e".repeat(40), repo: { full_name: "Sleep/Repo" } } } };
+  assert.equal(await pv.handlePullRequest(repoP), "building");
+  const p = db.getPreview("Sleep/Repo", 9)!;
+  deploymentState[p.deploymentId!] = { buildStatus: "succeeded", status: "running", buildStepTimestamps: { __start: Date.now() } };
+  await pv.checkBuilding();
+  assert.equal(db.getPreview("Sleep/Repo", 9)!.status, "ready");
+  // no traffic, last active long ago
+  db.touch(p.key, 0);
+  db.db.prepare("UPDATE activity SET last_active = 0 WHERE key = ?").run(p.key);
+  globalThis.fetch = (async (input: any, init: any = {}) => {
+    const url = String(input);
+    if (url.includes("/http-metrics")) return new Response(JSON.stringify({ requestRate: [{ x: Date.now() - 3600e3, y: 0 }] }), { status: 200 });
+    if (url.endsWith("/stop") || url.endsWith("/start")) { calls.push({ method: init.method ?? "GET", url, body: undefined }); return new Response("{}", { status: 200 }); }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+  await pv.sleepIdle();
+  assert.equal(db.getPreview("Sleep/Repo", 9)!.status, "sleeping");
+  assert.ok(calls.some((c) => c.url.endsWith(`/deployments/${p.deploymentId}/stop`)));
+  const r = await pv.wake(p.host);
+  assert.ok(calls.some((c) => c.url.endsWith(`/deployments/${p.deploymentId}/start`)));
+  assert.equal(r.state, "ready"); // the mock deployment is "running" and the URL answers
+  assert.equal(db.getPreview("Sleep/Repo", 9)!.status, "ready");
+  assert.equal((await pv.wake("nope.preview.sabhya.me")).state, "gone");
+  globalThis.fetch = realFetch === prevFetch ? prevFetch : prevFetch;
 });

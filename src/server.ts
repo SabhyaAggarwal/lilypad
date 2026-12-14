@@ -5,7 +5,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { accountAllowed, config } from "./config.ts";
 import { audit, claimDelivery, getCredentials, kvGet, kvSet, listPreviews, saveCredentials } from "./db.ts";
 import { verifySignature } from "./github.ts";
-import { checkBuilding, handlePullRequest, reconcileClosed } from "./previews.ts";
+import { checkBuilding, handlePullRequest, reconcileClosed, sleepIdle, wake } from "./previews.ts";
 import { tokenDaysLeft } from "./orchard.ts";
 import { redeliverFailed } from "./redeliver.ts";
 
@@ -33,6 +33,23 @@ app.get("/", (c) => {
   if (!getCredentials()) return c.redirect("/setup");
   const active = listPreviews(["building", "ready"]).length;
   return c.html(page(config.appName, `<h1>${esc(config.appName)}</h1><p class="muted">Every pull request gets its own preview at <code>&lt;pr&gt;-&lt;owner&gt;-&lt;repo&gt;.${esc(config.previewDomain)}</code>, rebuilt on each push and removed when the PR closes.</p><p>${active} preview${active === 1 ? "" : "s"} running.</p>`));
+});
+
+// ---------- wake-up links ----------
+app.get("/p/:host", async (c) => {
+  const host = c.req.param("host").toLowerCase();
+  if (!/^[a-z0-9-]{1,63}\./.test(host) || !host.endsWith(`.${config.previewDomain}`)) return c.text("not a preview", 404);
+  const r = await wake(host).catch(() => ({ state: "failed" as const, url: `https://${host}` }));
+  if (r.state === "ready") return c.redirect(r.url);
+  const msg = {
+    waking: "Waking the preview up. This page refreshes by itself; it usually takes a few seconds.",
+    building: "This preview is still building. This page refreshes by itself.",
+    failed: "This preview's last build failed. Check the comment on the pull request.",
+    gone: "This preview doesn't exist anymore (its pull request was closed).",
+  }[r.state];
+  const refresh = r.state === "waking" || r.state === "building" ? `<meta http-equiv="refresh" content="4">` : "";
+  c.header("Cache-Control", "no-store");
+  return c.html(page(`${config.appName} preview`, `${refresh}<h1>${esc(host.split(".")[0])}</h1><p class="muted">${esc(msg)}</p>`));
 });
 
 // ---------- webhooks ----------
@@ -160,6 +177,7 @@ const every = (ms: number, name: string, fn: () => Promise<unknown>) => {
 };
 every(15_000, "build check", checkBuilding);
 every(2 * 60_000, "reconcile", reconcileClosed);
+every(5 * 60_000, "sleep idle", sleepIdle);
 every(12 * 3600_000, "token age", async () => log("orchard token days left (approx):", tokenDaysLeft()));
 every(5 * 60_000, "redeliver", async () => {
   const n = await redeliverFailed();

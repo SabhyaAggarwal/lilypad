@@ -46,7 +46,7 @@ Lilypad uses Orchard's repo detection (framework, port, build type). To override
 - **The Orchard token reaches only the `previews` project**, with `read` and `deploy` scopes, so it cannot touch production apps. Orchard caps tokens at 90 days, and project-limited tokens cannot mint new ones, so Lilypad tracks the token's age and, during the last 14 days, adds a warning with the one-line renew command to its PR comments.
 - **The GitHub App can read code and write only PR comments and deployments.** Its credentials came from the manifest flow and are stored in the service's private volume.
 - **Webhooks** are HMAC-verified and de-duplicated.
-- **Limits:** at most `MAX_PREVIEWS` (25) running at once, each requesting 50m CPU and 256 MiB of memory. Builds time out after 40 minutes.
+- **Resources:** a preview only uses resources while it runs: 25m CPU and 256 MiB (`PREVIEW_CPU_MILLI`, `PREVIEW_MEMORY_MIB`). Orchard makes the reservation its hard limit too, so memory covers a Next.js server's real ~170 MiB. After `SLEEP_AFTER_MINUTES` (30) with no traffic, a preview is **stopped**, using no CPU or memory. The PR link goes through `lilypad.sabhya.me/p/<host>`, which wakes it in a few seconds. At most `MAX_PREVIEWS` exist at once. Builds time out after 40 minutes.
 
 ## Running
 

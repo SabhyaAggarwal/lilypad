@@ -13,7 +13,7 @@ export type AppCredentials = {
   ownerLogin: string;
 };
 
-export type PreviewStatus = "building" | "ready" | "failed" | "removed";
+export type PreviewStatus = "building" | "ready" | "failed" | "removed" | "sleeping" | "waking";
 
 export type Preview = {
   key: string; // owner/repo#number (lowercase repo)
@@ -50,6 +50,7 @@ db.exec(`
     status TEXT NOT NULL, detail TEXT, build_requested_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS activity (key TEXT PRIMARY KEY, last_active INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, received_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS audit (at INTEGER NOT NULL, action TEXT NOT NULL, subject TEXT, detail TEXT);
 `);
@@ -123,6 +124,20 @@ export function savePreview(p: Preview) {
     p.key, p.repo, p.number, p.installationId, p.branch, p.headSha, p.host, p.deploymentId, p.ingressId, p.ghDeploymentId,
     p.status, p.detail, p.buildRequestedAt, p.createdAt, now(),
   );
+}
+
+// Last time a preview was visited through Lilypad, built, or woken.
+export function touch(key: string, at = now()) {
+  db.prepare("INSERT INTO activity (key, last_active) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET last_active = MAX(last_active, excluded.last_active)").run(key, at);
+}
+export function lastActive(key: string): number {
+  const r = db.prepare("SELECT last_active FROM activity WHERE key = ?").get(key) as { last_active: number } | undefined;
+  return r?.last_active ?? 0;
+}
+
+export function getPreviewByHost(host: string): Preview | null {
+  const r = db.prepare("SELECT * FROM previews WHERE host = ? ORDER BY updated_at DESC LIMIT 1").get(host.toLowerCase());
+  return r ? row(r) : null;
 }
 
 export function listPreviews(statuses?: PreviewStatus[]): Preview[] {
