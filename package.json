@@ -1,0 +1,10 @@
+{
+  "name": "lilypad",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PR preview deployments on Orchard: every pull request gets its own URL, removed when the PR closes.",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "start": "node src/server.ts", "test": "node --test test/" },
+  "dependencies": { "@hono/node-server": "2.1.12", "hono": "4.13.27", "jose": "6.3.1" }
+}

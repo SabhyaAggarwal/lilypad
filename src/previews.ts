@@ -1,0 +1,345 @@
+import { createHash } from "node:crypto";
+import { config } from "./config.ts";
+import { audit, getCredentials, getPreview, listPreviews, now, previewKey, savePreview, type Preview } from "./db.ts";
+import { gh, GitHubError, serviceToken } from "./github.ts";
+import { detect, orchard, OrchardError } from "./orchard.ts";
+
+export const MARKER = "<!-- lilypad:preview -->";
+const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
+
+// "{pr}-{owner}-{repo}.preview.sabhya.me", kept to one valid DNS label.
+export function previewHost(repo: string, number: number): string {
+  const raw = `${number}-${repo.replace("/", "-")}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  const label = raw.length <= 63 ? raw : `${raw.slice(0, 54).replace(/-$/, "")}-${createHash("sha1").update(raw).digest("hex").slice(0, 8)}`;
+  return `${label}.${config.previewDomain}`;
+}
+
+// Orchard deployment name: short, unique, DNS-safe.
+export function deploymentName(repo: string, number: number): string {
+  const base = `pr${number}-${repo.split("/")[1]}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-");
+  const hash = createHash("sha1").update(repo.toLowerCase()).digest("hex").slice(0, 6);
+  return `${base.slice(0, 40).replace(/-$/, "")}-${hash}`;
+}
+
+export type RepoPreviewConfig = {
+  disabled?: boolean;
+  buildType?: "railpack" | "dockerfile";
+  dockerfilePath?: string;
+  rootDirectory?: string;
+  port?: number;
+  buildCommand?: string;
+  installCommand?: string;
+  startCommand?: string;
+  outputDirectory?: string;
+  env?: Record<string, string>;
+};
+
+// Optional .github/preview.json on the PR's head commit overrides detection.
+// It is public repo content, so env values from it must not be secrets.
+async function repoConfig(token: string, repo: string, sha: string): Promise<RepoPreviewConfig | null> {
+  try {
+    const f = await gh<{ content: string }>(token, "GET", `/repos/${repo}/contents/.github/preview.json?ref=${sha}`);
+    const parsed = JSON.parse(Buffer.from(f.content, "base64").toString("utf8"));
+    return parsed && typeof parsed === "object" ? (parsed as RepoPreviewConfig) : null;
+  } catch (e) {
+    if (e instanceof GitHubError && e.status === 404) return null;
+    if (e instanceof SyntaxError) throw new Error(".github/preview.json is not valid JSON");
+    throw e;
+  }
+}
+
+const str = (v: unknown, max = 300) => (typeof v === "string" && v.length <= max ? v : undefined);
+
+async function buildSettings(token: string, repo: string, sha: string) {
+  const cfg = await repoConfig(token, repo, sha);
+  if (cfg?.disabled) return { disabled: true as const };
+  const [owner, name] = repo.split("/");
+  const d = await detect(owner, name).catch((e) => {
+    log("detect failed", repo, (e as Error).message);
+    return {} as Awaited<ReturnType<typeof detect>>;
+  });
+  const env: { key: string; value: string }[] = [];
+  for (const e of d.env ?? []) env.push({ key: e.key, value: e.value });
+  for (const [k, v] of Object.entries(cfg?.env ?? {})) {
+    if (/^[A-Z_][A-Z0-9_]{0,100}$/.test(k) && typeof v === "string" && v.length < 2000) {
+      const i = env.findIndex((x) => x.key === k);
+      if (i >= 0) env[i] = { key: k, value: v };
+      else env.push({ key: k, value: v });
+    }
+  }
+  const port = Number.isInteger(cfg?.port) ? cfg!.port! : d.ports?.[0] ?? 3000;
+  if (!env.some((e) => e.key === "PORT")) env.push({ key: "PORT", value: String(port) });
+  const buildType = cfg?.buildType === "dockerfile" || cfg?.buildType === "railpack" ? cfg.buildType : d.buildType ?? "railpack";
+  return {
+    disabled: false as const,
+    port,
+    body: {
+      buildType,
+      ...(buildType === "dockerfile" ? { dockerfilePath: str(cfg?.dockerfilePath) ?? d.dockerfilePath ?? "Dockerfile", buildFromRoot: true } : {}),
+      rootDirectory: str(cfg?.rootDirectory) ?? d.rootDirectory ?? null,
+      buildCommand: str(cfg?.buildCommand) ?? d.buildCommand ?? null,
+      installCommand: str(cfg?.installCommand) ?? d.installCommand ?? null,
+      startCommand: str(cfg?.startCommand) ?? d.startCommand ?? null,
+      outputDirectory: str(cfg?.outputDirectory) ?? d.outputDirectory ?? null,
+      env: env.map((e) => ({ ...e, secret: false })),
+    },
+  };
+}
+
+// ---------- PR comment ----------
+async function upsertComment(token: string, repo: string, number: number, body: string) {
+  const bot = `${getCredentials()?.slug}[bot]`;
+  const full = `${body}\n${MARKER}`;
+  for (let page = 1; page <= 10; page++) {
+    const list: any[] = await gh(token, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+    const mine = list.find((c) => c.user?.login === bot && String(c.body).includes(MARKER));
+    if (mine) {
+      if (mine.body !== full) await gh(token, "PATCH", `/repos/${repo}/issues/comments/${mine.id}`, { body: full });
+      return;
+    }
+    if (list.length < 100) break;
+  }
+  await gh(token, "POST", `/repos/${repo}/issues/${number}/comments`, { body: full });
+}
+
+function commentBody(p: Preview, extra?: string): string {
+  const url = `https://${p.host}`;
+  const sha = p.headSha.slice(0, 7);
+  const logs = p.deploymentId ? `${config.orchardDashboard}/deployments/${p.deploymentId}` : null;
+  const row = (status: string) =>
+    `| Status | Commit | Preview | Updated |\n|---|---|---|---|\n| ${status} | \`${sha}\` | ${p.status === "removed" ? `~~${url}~~` : `[${p.host}](${url})`} | ${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC |`;
+  switch (p.status) {
+    case "building":
+      return `### 🪷 ${config.appName} preview\n\n${row("🔨 Building")}\n\nThe preview URL will start working when the build finishes.${extra ? `\n\n${extra}` : ""}`;
+    case "ready":
+      return `### 🪷 ${config.appName} preview\n\n${row("✅ Ready")}\n\n**[Open the preview →](${url})**\n\nIt's rebuilt on every push and removed when this PR is closed or merged.`;
+    case "failed":
+      return `### 🪷 ${config.appName} preview\n\n${row("❌ Failed")}\n\n${p.detail ?? "The build failed."}${logs ? ` Build logs are in Orchard (repo owners only).` : ""} Push a fix to try again.`;
+    case "removed":
+      return `### 🪷 ${config.appName} preview\n\n${row("🧹 Removed")}\n\n${extra ?? "This PR was closed, so its preview was taken down."}`;
+  }
+}
+
+// ---------- GitHub deployments (the "View deployment" button) ----------
+async function ghDeploymentStart(token: string, p: Preview): Promise<number | null> {
+  try {
+    const d = await gh(token, "POST", `/repos/${p.repo}/deployments`, {
+      ref: p.headSha,
+      environment: `preview/pr-${p.number}`,
+      transient_environment: true,
+      production_environment: false,
+      auto_merge: false,
+      required_contexts: [],
+      description: `${config.appName} preview for #${p.number}`,
+    });
+    await ghDeploymentStatus(token, p.repo, d.id, "in_progress", p);
+    return d.id;
+  } catch (e) {
+    log("github deployment failed", p.repo, (e as Error).message);
+    return null;
+  }
+}
+
+async function ghDeploymentStatus(token: string, repo: string, id: number | null, state: string, p: Preview) {
+  if (!id) return;
+  try {
+    await gh(token, "POST", `/repos/${repo}/deployments/${id}/statuses`, {
+      state,
+      environment_url: state === "success" ? `https://${p.host}` : undefined,
+      log_url: p.deploymentId ? `${config.orchardDashboard}/deployments/${p.deploymentId}` : undefined,
+      auto_inactive: true,
+    });
+  } catch (e) {
+    log("github deployment status failed", repo, (e as Error).message);
+  }
+}
+
+// ---------- lifecycle ----------
+export async function upsertPreview(repo: string, installationId: number, pr: any, action: string): Promise<string> {
+  const token = await serviceToken(installationId);
+  const number: number = pr.number;
+  const sameRepo = pr.head?.repo?.full_name?.toLowerCase() === repo.toLowerCase();
+  if (!sameRepo) {
+    // Fork code would run on our server with nobody vouching for it.
+    if (action === "opened") {
+      await upsertComment(token, repo, number, `### 🪷 ${config.appName} preview\n\nPreviews are only built for branches in this repository, not forks.`);
+    }
+    return "fork: skipped";
+  }
+  const existing = getPreview(repo, number);
+  if (existing && existing.headSha === pr.head.sha && existing.status !== "removed" && existing.status !== "failed" && action !== "reopened") {
+    return "already building/built this commit";
+  }
+  const settings = await buildSettings(token, repo, pr.head.sha);
+  if (settings.disabled) return "disabled by .github/preview.json";
+
+  if (!existing?.deploymentId || existing.status === "removed") {
+    const active = listPreviews(["building", "ready", "failed"]).filter((p) => p.deploymentId).length;
+    if (active >= config.maxPreviews) {
+      await upsertComment(token, repo, number, `### 🪷 ${config.appName} preview\n\nSkipped: ${config.maxPreviews} previews are already running. One will free up when another PR closes.`);
+      audit("preview limit reached", previewKey(repo, number));
+      return "limit reached";
+    }
+  }
+
+  const p: Preview = {
+    key: previewKey(repo, number),
+    repo: repo.toLowerCase(),
+    number,
+    installationId,
+    branch: pr.head.ref,
+    headSha: pr.head.sha,
+    host: previewHost(repo, number),
+    deploymentId: existing?.status === "removed" ? null : existing?.deploymentId ?? null,
+    ingressId: existing?.status === "removed" ? null : existing?.ingressId ?? null,
+    ghDeploymentId: null,
+    status: "building",
+    detail: null,
+    buildRequestedAt: now(),
+    createdAt: existing?.createdAt ?? now(),
+    updatedAt: now(),
+  };
+
+  try {
+    if (!p.deploymentId) {
+      if (!config.previewProjectId) throw new Error("PREVIEW_PROJECT_ID is not set");
+      const dep = await orchard("POST", `/projects/${config.previewProjectId}/deployments/from-github`, {
+        name: deploymentName(repo, number),
+        githubRepo: repo,
+        branch: p.branch,
+        port: settings.port,
+        replicas: 1,
+        cpuRequestMilli: 50,
+        memoryRequestBytes: 256 * 1024 * 1024,
+        ...settings.body,
+      });
+      p.deploymentId = dep.id;
+      savePreview(p);
+      // We start builds ourselves (one per push), so Orchard shouldn't as well.
+      await orchard("POST", `/deployments/${p.deploymentId}/auto-deploy/disable`).catch((e) => log("auto-deploy disable failed", (e as Error).message));
+      const ing = await orchard("POST", `/deployments/${p.deploymentId}/ingresses`, { host: p.host, servicePort: settings.port, tlsEnabled: true });
+      p.ingressId = ing?.id ?? null;
+      audit("preview created", p.key, `${p.host} -> ${p.deploymentId}`);
+    } else {
+      // Branch may have been renamed; keep the deployment pointed at it, then rebuild.
+      if (existing && existing.branch !== p.branch) {
+        await orchard("PUT", `/deployments/${p.deploymentId}/github-repo`, { repoUrl: repo, branch: p.branch }).catch(() => {});
+      }
+      await orchard("POST", `/deployments/${p.deploymentId}/rebuild`);
+      audit("preview rebuild", p.key, p.headSha.slice(0, 7));
+    }
+  } catch (e) {
+    p.status = "failed";
+    p.detail = e instanceof OrchardError ? `Orchard refused the deployment (${e.status}).` : `Couldn't start the build: ${(e as Error).message.slice(0, 200)}`;
+    savePreview(p);
+    await upsertComment(token, repo, number, commentBody(p));
+    log("preview start failed", p.key, (e as Error).message);
+    return "failed to start";
+  }
+  p.ghDeploymentId = await ghDeploymentStart(token, p);
+  savePreview(p);
+  await upsertComment(token, repo, number, commentBody(p));
+  return "building";
+}
+
+export async function removePreview(repo: string, number: number, reason: string): Promise<string> {
+  const p = getPreview(repo, number);
+  if (!p || p.status === "removed") return "nothing to remove";
+  if (p.deploymentId) {
+    try {
+      await orchard("DELETE", `/deployments/${p.deploymentId}`);
+    } catch (e) {
+      if (!(e instanceof OrchardError && e.status === 404)) {
+        log("preview delete failed", p.key, (e as Error).message);
+        return "delete failed, will retry";
+      }
+    }
+  }
+  p.status = "removed";
+  p.detail = reason;
+  savePreview(p);
+  audit("preview removed", p.key, reason);
+  try {
+    const token = await serviceToken(p.installationId);
+    await ghDeploymentStatus(token, p.repo, p.ghDeploymentId, "inactive", p);
+    await upsertComment(token, p.repo, p.number, commentBody(p, reason));
+  } catch (e) {
+    log("removal comment failed", (e as Error).message);
+  }
+  return "removed";
+}
+
+// ---------- background checks ----------
+async function urlResponds(host: string): Promise<boolean> {
+  try {
+    const res = await fetch(`https://${host}/`, { redirect: "manual", signal: AbortSignal.timeout(8000) });
+    // Any answer from the app counts (even its own 404); gateway errors mean it isn't up yet.
+    return ![502, 503, 504].includes(res.status);
+  } catch {
+    return false;
+  }
+}
+
+export async function checkBuilding() {
+  for (const p of listPreviews(["building"])) {
+    if (!p.deploymentId) continue;
+    try {
+      const d = await orchard("GET", `/deployments/${p.deploymentId}`);
+      const token = await serviceToken(p.installationId);
+      const timedOut = now() - p.buildRequestedAt > config.buildTimeoutMinutes * 60;
+      if (d.buildStatus === "failed" || timedOut) {
+        p.status = "failed";
+        p.detail = timedOut ? `The build didn't finish within ${config.buildTimeoutMinutes} minutes.` : `The build failed${d.buildError ? `: \`${String(d.buildError).slice(0, 200).replace(/`/g, "'")}\`` : "."}`;
+        savePreview(p);
+        await ghDeploymentStatus(token, p.repo, p.ghDeploymentId, "failure", p);
+        await upsertComment(token, p.repo, p.number, commentBody(p));
+        audit("preview failed", p.key, p.detail);
+        continue;
+      }
+      const startedAfterRequest = d.buildStepTimestamps?.__start ? d.buildStepTimestamps.__start / 1000 >= p.buildRequestedAt - 30 : true;
+      const built = d.buildStatus === "succeeded" && startedAfterRequest && d.status === "running";
+      if (built && (await urlResponds(p.host))) {
+        p.status = "ready";
+        p.detail = null;
+        savePreview(p);
+        await ghDeploymentStatus(token, p.repo, p.ghDeploymentId, "success", p);
+        await upsertComment(token, p.repo, p.number, commentBody(p));
+        audit("preview ready", p.key, p.headSha.slice(0, 7));
+      }
+    } catch (e) {
+      log("check failed", p.key, (e as Error).message);
+    }
+  }
+}
+
+// Remove previews whose PR closed while we weren't listening.
+export async function reconcileClosed() {
+  for (const p of listPreviews(["building", "ready", "failed"])) {
+    try {
+      const token = await serviceToken(p.installationId);
+      const pr = await gh(token, "GET", `/repos/${p.repo}/pulls/${p.number}`);
+      if (pr.state === "closed") await removePreview(p.repo, p.number, pr.merged_at ? "This PR was merged, so its preview was taken down." : "This PR was closed, so its preview was taken down.");
+    } catch (e) {
+      if (e instanceof GitHubError && (e.status === 404 || e.status === 403)) await removePreview(p.repo, p.number, "The PR is gone, so its preview was taken down.");
+      else log("reconcile failed", p.key, (e as Error).message);
+    }
+  }
+}
+
+export async function handlePullRequest(payload: any): Promise<string> {
+  const repo: string = payload.repository.full_name;
+  const inst: number = payload.installation.id;
+  const pr = payload.pull_request;
+  switch (payload.action) {
+    case "opened":
+    case "reopened":
+    case "synchronize":
+    case "ready_for_review":
+      if (pr.state !== "open") return "not open";
+      return upsertPreview(repo, inst, pr, payload.action);
+    case "closed":
+      return removePreview(repo, pr.number, pr.merged ? "This PR was merged, so its preview was taken down." : "This PR was closed, so its preview was taken down.");
+    default:
+      return "ignored action";
+  }
+}

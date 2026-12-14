@@ -1,0 +1,61 @@
+# Lilypad 🪷
+
+PR preview deployments on [Orchard](https://orchard.sabhya.me). Each pull request gets its own live URL:
+
+```
+https://<pr>-<owner>-<repo>.preview.sabhya.me
+```
+
+The preview is rebuilt on every push and **deleted when the PR is closed or merged**.
+
+## What happens
+
+| PR event | Lilypad |
+|---|---|
+| opened / reopened | Creates an Orchard deployment of the PR's branch in the `previews` project, adds the `*.preview.sabhya.me` route, and posts one comment (🔨 Building). |
+| new push | Rebuilds the same deployment for the new commit. Lilypad starts the builds itself; Orchard's own auto-deploy is turned off for previews. |
+| build done | Updates the comment to ✅ Ready with the link, and sets a GitHub deployment so the PR gets a **View deployment** button. |
+| build failed | Updates the comment to ❌ Failed with the error. |
+| closed / merged | Deletes the Orchard deployment, marks the GitHub deployment inactive, and updates the comment to 🧹 Removed. |
+
+A sweep every 10 minutes also removes previews whose PR closed while the service was down.
+
+## Build settings
+
+Lilypad uses Orchard's repo detection (framework, port, build type). To override it, commit `.github/preview.json`:
+
+```json
+{
+  "buildType": "dockerfile",
+  "dockerfilePath": "Dockerfile",
+  "port": 3000,
+  "rootDirectory": "apps/web",
+  "env": { "NEXT_PUBLIC_API_URL": "https://staging.example.com" },
+  "disabled": false
+}
+```
+
+`env` values are public repo content, so never put secrets there. Previews get no production secrets.
+
+## Security
+
+- **Only branches in the same repo get a preview.** Fork PRs are skipped, so code from strangers never runs on the server.
+- **Allowed accounts only.** Events from installs on any other account are ignored.
+- **The Orchard token reaches only the `previews` project**, with `read` and `deploy` scopes. It can't touch production apps. It lasts 90 days at most, so Lilypad **rotates it itself** 30 days before it expires: it mints a successor with the same restrictions, checks that it works, then revokes the old one.
+- **The GitHub App can read code and write only PR comments and deployments.** Its credentials came from the manifest flow and are stored in the service's private volume.
+- **Webhooks** are HMAC-verified and de-duplicated.
+- **Limits:** at most `MAX_PREVIEWS` (25) running at once, each requesting 50m CPU and 256 MiB of memory. Builds time out after 40 minutes.
+
+## Running
+
+| Env | Meaning |
+|---|---|
+| `PUBLIC_URL` | Public origin of this service (the webhook target) |
+| `OWNER_LOGIN` | GitHub account that creates the app |
+| `ALLOWED_ACCOUNTS` | Comma-separated users/orgs it serves |
+| `PREVIEW_PROJECT_ID` | Orchard project that holds the previews |
+| `PREVIEW_DOMAIN` | Defaults to `preview.sabhya.me` (needs wildcard DNS to the cluster) |
+| `ORCHARD_TOKEN` | Bootstrap Orchard token (secret). After the first rotation the live token is kept in the database. |
+| `DATA_DIR` | Persistent volume for SQLite |
+
+`npm test` runs the lifecycle tests.
