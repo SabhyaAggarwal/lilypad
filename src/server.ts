@@ -143,7 +143,7 @@ const every = (ms: number, name: string, fn: () => Promise<unknown>) => {
   setTimeout(tick, 5000).unref();
 };
 every(15_000, "build check", checkBuilding);
-every(10 * 60_000, "reconcile", reconcileClosed);
+every(2 * 60_000, "reconcile", reconcileClosed);
 every(12 * 3600_000, "token rotation", async () => log("token rotation:", await rotateIfNeeded()));
 
 serve({ fetch: app.fetch, port: config.port }, () => log(`${config.appName} listening on :${config.port} (${config.publicUrl})`));

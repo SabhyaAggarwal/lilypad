@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { config } from "./config.ts";
 import { audit, getCredentials, getPreview, listPreviews, now, previewKey, savePreview, type Preview } from "./db.ts";
 import { gh, GitHubError, serviceToken } from "./github.ts";
-import { detect, orchard, OrchardError } from "./orchard.ts";
+import { currentToken, detect, orchard, OrchardError } from "./orchard.ts";
+
+const NOT_CONNECTED = "Lilypad isn't connected to Orchard yet. It will retry by itself once it is.";
 
 export const MARKER = "<!-- lilypad:preview -->";
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
@@ -200,9 +202,15 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
     updatedAt: now(),
   };
 
+  if (!currentToken() || !config.previewProjectId) {
+    p.status = "failed";
+    p.detail = NOT_CONNECTED;
+    savePreview(p);
+    await upsertComment(token, repo, number, commentBody(p));
+    return "not connected";
+  }
   try {
     if (!p.deploymentId) {
-      if (!config.previewProjectId) throw new Error("PREVIEW_PROJECT_ID is not set");
       const dep = await orchard("POST", `/projects/${config.previewProjectId}/deployments/from-github`, {
         name: deploymentName(repo, number),
         githubRepo: repo,
@@ -318,6 +326,10 @@ export async function reconcileClosed() {
     try {
       const token = await serviceToken(p.installationId);
       const pr = await gh(token, "GET", `/repos/${p.repo}/pulls/${p.number}`);
+      if (pr.state === "open" && p.status === "failed" && p.detail === NOT_CONNECTED && currentToken()) {
+        await upsertPreview(p.repo, p.installationId, pr, "reopened");
+        continue;
+      }
       if (pr.state === "closed") await removePreview(p.repo, p.number, pr.merged_at ? "This PR was merged, so its preview was taken down." : "This PR was closed, so its preview was taken down.");
     } catch (e) {
       if (e instanceof GitHubError && (e.status === 404 || e.status === 403)) await removePreview(p.repo, p.number, "The PR is gone, so its preview was taken down.");
