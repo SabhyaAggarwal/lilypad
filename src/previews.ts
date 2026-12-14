@@ -283,6 +283,8 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
     log("preview start failed", p.key, (e as Error).message);
     return "failed to start";
   }
+  // The previous commit's GitHub deployment is superseded; don't leave it "in progress".
+  if (existing?.ghDeploymentId) await ghDeploymentStatus(token, repo, existing.ghDeploymentId, "inactive", p);
   p.ghDeploymentId = await ghDeploymentStart(token, p);
   savePreview(p);
   await upsertComment(token, repo, number, commentBody(p));
