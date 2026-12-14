@@ -11,7 +11,9 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 export const bounds = {
   memMinMiB: Number(process.env.SCALE_MEM_MIN_MIB ?? 128),
   memMaxMiB: Number(process.env.SCALE_MEM_MAX_MIB ?? 1024),
-  cpuMin: Number(process.env.SCALE_CPU_MIN_MILLI ?? 10),
+  // Page renders are bursty and 30 s averages hide the bursts, so keep a floor
+  // that serves a page without throttling.
+  cpuMin: Number(process.env.SCALE_CPU_MIN_MILLI ?? 50),
   cpuMax: Number(process.env.SCALE_CPU_MAX_MILLI ?? 500),
 };
 
@@ -47,8 +49,10 @@ export function decide(o: { cur: Current; cpu: Point[]; mem: Point[]; now: numbe
     why.push(`memory: peak ${Math.round(memPeak)} MiB of ${cur.memMiB}`);
   }
   const cpuRecent = inWindow(o.cpu, now, UP_WINDOW, fresh);
-  const busy = cpuRecent.filter((p) => p.y >= 0.85 * cur.cpuMilli).length;
-  if (cpuRecent.length >= 2 && busy / cpuRecent.length >= 0.5) {
+  // 30 s averages hide short bursts, so any sample near the limit (or a busy
+  // average) means requests are being throttled.
+  const cpuAvg = cpuRecent.reduce((t, p) => t + p.y, 0) / Math.max(cpuRecent.length, 1);
+  if (cpuRecent.length >= 1 && (max(cpuRecent) >= 0.75 * cur.cpuMilli || cpuAvg >= 0.5 * cur.cpuMilli)) {
     cpu = cur.cpuMilli * 2;
     why.push(`cpu: at its ${cur.cpuMilli}m limit`);
   }

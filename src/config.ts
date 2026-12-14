@@ -34,7 +34,7 @@ export const config = {
   sleepAfterMinutes: Number(process.env.SLEEP_AFTER_MINUTES ?? 30),
   // What a running preview reserves. Orchard makes this its hard limit too, so
   // memory must cover real usage (a Next.js server idles at ~170 MiB).
-  previewCpuMilli: Number(process.env.PREVIEW_CPU_MILLI ?? 25),
+  previewCpuMilli: Number(process.env.PREVIEW_CPU_MILLI ?? 100),
   previewMemoryMiB: Number(process.env.PREVIEW_MEMORY_MIB ?? 256),
   appName: process.env.APP_NAME ?? "Lilypad",
   // Name registered on GitHub ("Lilypad" itself is reserved by an existing account).
