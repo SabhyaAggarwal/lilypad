@@ -179,6 +179,23 @@ async function ghDeploymentStart(token: string, p: Preview): Promise<number | nu
   }
 }
 
+/** Points an existing preview at the build type detected for this commit, with the cache on. */
+async function syncBuildConfig(deploymentId: string, body: { buildType: string; dockerfilePath?: string; buildFromRoot?: boolean; rootDirectory?: string | null }) {
+  try {
+    const d = await orchard("GET", `/deployments/${deploymentId}`);
+    const want = body.buildType === "dockerfile"
+      ? { buildType: "dockerfile", dockerfilePath: body.dockerfilePath ?? "Dockerfile", buildFromRoot: true }
+      : { buildType: "railpack", rootDirectory: body.rootDirectory ?? null };
+    const changed = d?.buildType !== want.buildType || (want.buildType === "dockerfile" && d?.dockerfilePath !== want.dockerfilePath);
+    if (changed || !d?.persistentBuildCache) {
+      await orchard("PUT", `/deployments/${deploymentId}/build-config`, { ...(changed ? want : {}), persistentBuildCache: true });
+      if (changed) log("preview build type", deploymentId, `${d?.buildType} -> ${want.buildType}`);
+    }
+  } catch (e) {
+    log("build config sync failed", deploymentId, (e as Error).message);
+  }
+}
+
 /** Turns on Orchard's shared build cache for a preview. True if it was off. */
 async function useBuildCache(deploymentId: string): Promise<boolean> {
   try {
@@ -298,7 +315,9 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
         await orchard("PUT", `/deployments/${p.deploymentId}/github-repo`, { repoUrl: repo, branch: p.branch }).catch(() => {});
       }
       if (existing?.status === "sleeping") await orchard("POST", `/deployments/${p.deploymentId}/start`).catch(() => {});
-      await useBuildCache(p.deploymentId);
+      // Re-detect every push: a PR can add or drop a Dockerfile after its
+      // preview was created.
+      await syncBuildConfig(p.deploymentId, settings.body);
       await orchard("POST", `/deployments/${p.deploymentId}/rebuild`);
       audit("preview rebuild", p.key, p.headSha.slice(0, 7));
     }
