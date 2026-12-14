@@ -179,6 +179,19 @@ async function ghDeploymentStart(token: string, p: Preview): Promise<number | nu
   }
 }
 
+/** Turns on Orchard's shared build cache for a preview. True if it was off. */
+async function useBuildCache(deploymentId: string): Promise<boolean> {
+  try {
+    const d = await orchard("GET", `/deployments/${deploymentId}`);
+    if (d?.persistentBuildCache) return false;
+    await orchard("PUT", `/deployments/${deploymentId}/build-config`, { persistentBuildCache: true });
+    return true;
+  } catch (e) {
+    log("build cache not enabled", deploymentId, (e as Error).message);
+    return false;
+  }
+}
+
 async function ghDeploymentStatus(token: string, repo: string, id: number | null, state: string, p: Preview) {
   if (!id) return;
   try {
@@ -267,6 +280,13 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
       });
       p.deploymentId = dep.id;
       savePreview(p);
+      // Use Orchard's shared build cache. Without it Railpack downloads the
+      // whole toolchain on every build (~2.5 min). Creating the deployment
+      // already started a cold build, so restart it with the cache on.
+      if (await useBuildCache(p.deploymentId)) {
+        await orchard("POST", `/deployments/${p.deploymentId}/cancel`).catch(() => {});
+        await orchard("POST", `/deployments/${p.deploymentId}/rebuild`).catch((e) => log("cached rebuild failed", (e as Error).message));
+      }
       // We start builds ourselves (one per push), so Orchard shouldn't as well.
       await orchard("POST", `/deployments/${p.deploymentId}/auto-deploy/disable`).catch((e) => log("auto-deploy disable failed", (e as Error).message));
       const ing = await orchard("POST", `/deployments/${p.deploymentId}/ingresses`, { host: p.host, servicePort: settings.port, tlsEnabled: true });
@@ -278,6 +298,7 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
         await orchard("PUT", `/deployments/${p.deploymentId}/github-repo`, { repoUrl: repo, branch: p.branch }).catch(() => {});
       }
       if (existing?.status === "sleeping") await orchard("POST", `/deployments/${p.deploymentId}/start`).catch(() => {});
+      await useBuildCache(p.deploymentId);
       await orchard("POST", `/deployments/${p.deploymentId}/rebuild`);
       audit("preview rebuild", p.key, p.headSha.slice(0, 7));
     }
