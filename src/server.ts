@@ -85,7 +85,7 @@ function checkState(state: string | undefined) {
 app.get("/setup", (c) => {
   if (getCredentials()) return c.redirect("/");
   const manifest = JSON.stringify({
-    name: config.appName,
+    name: config.githubAppName,
     url: config.publicUrl,
     description: "Preview deployments for pull requests, hosted on Orchard. Each PR gets its own URL; it's removed when the PR closes.",
     hook_attributes: { url: `${config.publicUrl}/webhook`, active: true },

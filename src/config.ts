@@ -17,6 +17,8 @@ export const config = {
     .map((a) => a.trim().toLowerCase())
     .filter(Boolean),
   appName: process.env.APP_NAME ?? "Lilypad",
+  // Name registered on GitHub ("Lilypad" itself is reserved by an existing account).
+  githubAppName: process.env.GITHUB_APP_NAME ?? "Lilypad Previews",
   orchardApi: env("ORCHARD_API", "https://orchard.sabhya.me/apiv1").replace(/\/$/, ""),
   orchardDashboard: env("ORCHARD_DASHBOARD", "https://orchard.sabhya.me"),
   previewProjectId: process.env.PREVIEW_PROJECT_ID ?? "",
