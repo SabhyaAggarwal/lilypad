@@ -7,6 +7,12 @@ const env = (name: string, fallback?: string) => {
   return v;
 };
 
+export const accountAllowed = (account: string) => {
+  const a = account.toLowerCase();
+  if (config.blockedAccounts.includes(a)) return false;
+  return config.allowedAccounts.includes("*") || config.allowedAccounts.includes(a);
+};
+
 export const config = {
   port: Number(process.env.PORT ?? 8080),
   publicUrl: env("PUBLIC_URL", "http://localhost:8080").replace(/\/$/, ""),
@@ -16,6 +22,14 @@ export const config = {
     .split(",")
     .map((a) => a.trim().toLowerCase())
     .filter(Boolean),
+  // Accounts that can never get previews (abuse), even when ALLOWED_ACCOUNTS is "*".
+  blockedAccounts: (process.env.BLOCKED_ACCOUNTS ?? "")
+    .split(",")
+    .map((a) => a.trim().toLowerCase())
+    .filter(Boolean),
+  maxPreviewsPerAccount: Number(process.env.MAX_PREVIEWS_PER_ACCOUNT ?? 3),
+  // Previews with no push for this many days are removed.
+  previewTtlDays: Number(process.env.PREVIEW_TTL_DAYS ?? 7),
   appName: process.env.APP_NAME ?? "Lilypad",
   // Name registered on GitHub ("Lilypad" itself is reserved by an existing account).
   githubAppName: process.env.GITHUB_APP_NAME ?? "Lilypad Previews",

@@ -160,3 +160,31 @@ test("the number of running previews is capped", async () => {
   assert.equal(await pv.handlePullRequest(payload("opened", pr(3))), "building");
   assert.equal(await pv.handlePullRequest(payload("opened", pr(4))), "limit reached");
 });
+
+test("each account gets at most MAX_PREVIEWS_PER_ACCOUNT live previews", async () => {
+  const { config } = await import("../src/config.ts");
+  const saved = config.maxPreviewsPerAccount;
+  (config as any).maxPreviewsPerAccount = 1;
+  (config as any).maxPreviews = 50;
+  const other = { action: "opened", repository: { full_name: "Other/Thing" }, installation: { id: 5 }, pull_request: { number: 1, state: "open", head: { ref: "f", sha: "d".repeat(40), repo: { full_name: "Other/Thing" } } } };
+  assert.equal(await pv.handlePullRequest(other), "building");
+  const second = { ...other, pull_request: { ...other.pull_request, number: 2 } };
+  assert.equal(await pv.handlePullRequest(second), "account limit reached");
+  (config as any).maxPreviewsPerAccount = saved;
+});
+
+test("previews without a push for the TTL are removed", async () => {
+  const p = db.getPreview("Other/Thing", 1)!;
+  p.buildRequestedAt = Math.floor(Date.now() / 1000) - 8 * 86400;
+  db.savePreview(p);
+  await pv.reconcileClosed();
+  assert.equal(db.getPreview("Other/Thing", 1)!.status, "removed");
+});
+
+test("blocked accounts are never allowed, '*' allows the rest", async () => {
+  const { accountAllowed, config } = await import("../src/config.ts");
+  (config as any).allowedAccounts = ["*"];
+  (config as any).blockedAccounts = ["evil"];
+  assert.equal(accountAllowed("anyone"), true);
+  assert.equal(accountAllowed("Evil"), false);
+});

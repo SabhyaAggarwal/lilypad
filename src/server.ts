@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { config } from "./config.ts";
+import { accountAllowed, config } from "./config.ts";
 import { audit, claimDelivery, getCredentials, kvGet, kvSet, listPreviews, saveCredentials } from "./db.ts";
 import { verifySignature } from "./github.ts";
 import { checkBuilding, handlePullRequest, reconcileClosed } from "./previews.ts";
@@ -51,7 +51,7 @@ app.post("/webhook", bodyLimit({ maxSize: 10 * 1024 * 1024 }), async (c) => {
     return c.text("bad json", 400);
   }
   const account = String(payload.repository?.owner?.login ?? payload.installation?.account?.login ?? "").toLowerCase();
-  if (account && !config.allowedAccounts.includes(account)) {
+  if (account && !accountAllowed(account)) {
     if (event === "installation") audit("install from account not on allowlist", account);
     return c.text("account not allowed", 200);
   }
@@ -120,6 +120,21 @@ app.get("/setup/callback", async (c) => {
   audit("github app created", a.slug, String(a.id));
   return c.redirect(`https://github.com/apps/${a.slug}/installations/new`);
 });
+
+const LEGAL = {
+  privacy: ["Privacy policy", `<p class="muted">Last updated 14 December 2026.</p>
+<p>${config.appName} is a GitHub App run by Sabhya Aggarwal (<a href="https://github.com/${config.ownerLogin}">@${config.ownerLogin}</a>). It receives <b>pull_request</b> webhook events for repositories you install it on (repository name, PR number, branch, commit, author). It stores a record per preview (repository, PR number, branch, commit, status, preview host) until the preview is removed, plus a 90-day audit log.</p>
+<p>To build a preview it reads your repository's code at the PR's commit and runs it as a website on Orchard, publicly reachable at the preview URL until the PR closes or the preview expires. Don't put secrets in code or in <code>.github/preview.json</code>; previews get no secrets.</p>
+<p>Nothing is sold, shared, used for ads or used to train models. Uninstalling stops all events; open an issue at <a href="https://github.com/${config.ownerLogin}/lilypad/issues">github.com/${config.ownerLogin}/lilypad</a> to have records deleted sooner.</p>`],
+  terms: ["Terms of service", `<p class="muted">Last updated 14 December 2026.</p>
+<p>${config.appName} is free, open-source (<a href="https://github.com/${config.ownerLogin}/lilypad">source</a>) and provided <b>as is, without warranty or uptime guarantees</b>. Previews are for reviewing pull requests: each account may have at most ${config.maxPreviewsPerAccount} live previews, they're removed when the PR closes or after ${config.previewTtlDays} days without a push, and resources are limited.</p>
+<p>Don't use previews to host anything illegal, malicious or abusive (phishing, malware, spam, impersonation, cryptomining) or anything unrelated to reviewing your PR. Previews and accounts that do may be removed and blocked without notice. The service may change or end at any time.</p>`],
+  support: ["Support", `<p>Questions, bugs or abuse reports: <a href="https://github.com/${config.ownerLogin}/lilypad/issues/new">open an issue on GitHub</a>.</p>
+<p><b>How it works:</b> install the app, open a PR from a branch in the same repository, and a comment with the preview link appears on the PR, at <code>&lt;pr&gt;-&lt;owner&gt;-&lt;repo&gt;.${config.previewDomain}</code>. It's rebuilt on every push and removed when the PR closes or merges. Build settings are detected from your Dockerfile or package.json; override them with <code>.github/preview.json</code> (see the <a href="https://github.com/${config.ownerLogin}/lilypad#build-settings">README</a>).</p>`],
+} as const;
+for (const [path, [title, body]] of Object.entries(LEGAL)) {
+  app.get(`/${path}`, (c) => c.html(page(title, `<h1>${title}</h1><div style="text-align:left">${body}</div>`)));
+}
 
 app.onError((e, c) => {
   log("error", c.req.path, e.stack);

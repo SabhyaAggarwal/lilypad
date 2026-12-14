@@ -208,6 +208,13 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
   if (settings.disabled) return "disabled by .github/preview.json";
 
   if (!existing?.deploymentId || existing.status === "removed") {
+    const owner = repo.split("/")[0].toLowerCase();
+    const mine = listPreviews(["building", "ready", "failed"]).filter((p) => p.deploymentId && p.repo.split("/")[0] === owner);
+    if (mine.length >= config.maxPreviewsPerAccount) {
+      await upsertComment(token, repo, number, `### 🪷 ${config.appName} preview\n\nSkipped: this account already has ${config.maxPreviewsPerAccount} live previews (${mine.map((p) => `${p.repo}#${p.number}`).join(", ")}). Close one of those PRs, then push to this one.`);
+      audit("account preview limit reached", previewKey(repo, number));
+      return "account limit reached";
+    }
     const active = listPreviews(["building", "ready", "failed"]).filter((p) => p.deploymentId).length;
     if (active >= config.maxPreviews) {
       await upsertComment(token, repo, number, `### 🪷 ${config.appName} preview\n\nSkipped: ${config.maxPreviews} previews are already running. One will free up when another PR closes.`);
@@ -352,9 +359,14 @@ export async function checkBuilding() {
   }
 }
 
-// Remove previews whose PR closed while we weren't listening.
+// Remove previews whose PR closed while we weren't listening, and previews
+// with no push for PREVIEW_TTL_DAYS.
 export async function reconcileClosed() {
   for (const p of listPreviews(["building", "ready", "failed"])) {
+    if (p.deploymentId && now() - p.buildRequestedAt > config.previewTtlDays * 86400) {
+      await removePreview(p.repo, p.number, `This preview was removed after ${config.previewTtlDays} days without a push. Push to the PR to bring it back.`);
+      continue;
+    }
     try {
       const token = await serviceToken(p.installationId);
       const pr = await gh(token, "GET", `/repos/${p.repo}/pulls/${p.number}`);
