@@ -41,7 +41,7 @@ Lilypad uses Orchard's repo detection (framework, port, build type). To override
 
 - **Only branches in the same repo get a preview.** Fork PRs are skipped, so code from strangers never runs on the server.
 - **Allowed accounts only.** Events from installs on any other account are ignored.
-- **The Orchard token reaches only the `previews` project**, with `read` and `deploy` scopes. It can't touch production apps. It lasts 90 days at most, so Lilypad **rotates it itself** 30 days before it expires: it mints a successor with the same restrictions, checks that it works, then revokes the old one.
+- **The Orchard token reaches only the `previews` project**, with `read` and `deploy` scopes, so it cannot touch production apps. Orchard caps tokens at 90 days, and project-limited tokens cannot mint new ones, so Lilypad tracks the token's age and, during the last 14 days, adds a warning with the one-line renew command to its PR comments.
 - **The GitHub App can read code and write only PR comments and deployments.** Its credentials came from the manifest flow and are stored in the service's private volume.
 - **Webhooks** are HMAC-verified and de-duplicated.
 - **Limits:** at most `MAX_PREVIEWS` (25) running at once, each requesting 50m CPU and 256 MiB of memory. Builds time out after 40 minutes.

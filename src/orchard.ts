@@ -1,5 +1,6 @@
 import { config } from "./config.ts";
-import { audit, kvGet, kvSet } from "./db.ts";
+import { createHash } from "node:crypto";
+import { kvGet, kvSet } from "./db.ts";
 
 export class OrchardError extends Error {
   status: number;
@@ -30,70 +31,18 @@ export async function orchard<T = any>(method: string, path: string, body?: unkn
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-export type Detected = {
-  buildType?: "railpack" | "dockerfile";
-  dockerfilePath?: string | null;
-  rootDirectory?: string | null;
-  buildCommand?: string | null;
-  installCommand?: string | null;
-  startCommand?: string | null;
-  outputDirectory?: string | null;
-  ports?: number[];
-  env?: { key: string; value: string }[];
-};
-
-export const detect = (owner: string, repo: string) =>
-  orchard<Detected>("GET", `/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/detect`);
-
-// ---- Token rotation ----
-// Orchard tokens live at most 90 days. Before ours runs out, mint a successor
-// with the same scopes and project restriction, switch to it, and revoke the old.
-type TokenInfo = { id: string; name: string; expiresAt: string | null; scopes: string[]; restrictedProjectIds: string[] };
-
-function findTokenString(o: unknown): string | null {
-  if (typeof o === "string") return o.startsWith("orch_") ? o : null;
-  if (o && typeof o === "object") {
-    for (const v of Object.values(o)) {
-      const t = findTokenString(v);
-      if (t) return t;
-    }
-  }
-  return null;
+// Project-limited tokens can't use Orchard's account routes (token API, repo
+// detection), so the token can't rotate itself. Track when we first saw it and
+// warn before Orchard's 90-day limit runs out.
+const TOKEN_DAYS = 90;
+export function tokenDaysLeft(): number | null {
+  const token = currentToken();
+  if (!token) return null;
+  const fp = createHash("sha256").update(token).digest("hex").slice(0, 16);
+  const key = `token_first_seen:${fp}`;
+  let first = kvGet(key);
+  if (!first) kvSet(key, (first = String(Date.now())));
+  return Math.floor((Number(first) + TOKEN_DAYS * 86400e3 - Date.now()) / 86400e3);
 }
 
-export async function rotateIfNeeded(force = false): Promise<string> {
-  if (!currentToken()) return "no token";
-  const list = await orchard<TokenInfo[] | { tokens: TokenInfo[] }>("GET", "/auth/tokens");
-  const tokens = Array.isArray(list) ? list : list.tokens;
-  const knownId = kvGet("orchard_token_id");
-  const mine =
-    tokens.find((t) => t.id === knownId) ??
-    tokens.filter((t) => t.name.startsWith("lilypad")).sort((a, b) => Date.parse(b.expiresAt ?? "0") - Date.parse(a.expiresAt ?? "0"))[0];
-  if (!mine) return "own token not found in list";
-  if (!mine.expiresAt) return "token never expires";
-  const daysLeft = (Date.parse(mine.expiresAt) - Date.now()) / 86400e3;
-  kvSet("orchard_token_expires_at", mine.expiresAt);
-  if (!force && daysLeft > config.rotateDaysBefore) return `ok, ${Math.floor(daysLeft)} days left`;
-
-  const projectIds = mine.restrictedProjectIds.length ? mine.restrictedProjectIds : config.previewProjectId ? [config.previewProjectId] : [];
-  const created = await orchard("POST", "/auth/tokens", {
-    name: `lilypad-previews-${new Date().toISOString().slice(0, 10)}`,
-    scopes: mine.scopes.filter((s) => s === "read" || s === "deploy"),
-    projectIds,
-    expiresInHours: 90 * 24,
-  });
-  const token = findTokenString(created);
-  const id = (created as any)?.id ?? (created as any)?.token?.id ?? null;
-  if (!token) throw new Error("token rotation: Orchard didn't return a token");
-  kvSet("orchard_token", token);
-  if (id) kvSet("orchard_token_id", String(id));
-  // Prove the new token works before dropping the old one.
-  await orchard("GET", "/auth/tokens");
-  try {
-    const old = process.env.ORCHARD_TOKEN;
-    const res = await fetch(`${config.orchardApi}/auth/tokens/${mine.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}`, "User-Agent": "lilypad" } });
-    if (!res.ok && old) await fetch(`${config.orchardApi}/auth/tokens/${mine.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${old}`, "User-Agent": "lilypad" } });
-  } catch {}
-  audit("orchard token rotated", null, `old ${mine.id} expired ${mine.expiresAt}; new ${id ?? "?"}`);
-  return "rotated";
-}
+export const RENEW_COMMAND = `orchard auth token create --name lilypad-previews --project ${config.previewProjectId} --scope read --scope deploy --expires-in 90d -o json | jq -er '"ORCHARD_TOKEN=" + .token' | orchard deploy env set ${process.env.LILYPAD_DEPLOYMENT_ID ?? "<lilypad deployment id>"} --secret --file /dev/stdin --yes`;

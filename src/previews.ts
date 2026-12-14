@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { config } from "./config.ts";
 import { audit, getCredentials, getPreview, listPreviews, now, previewKey, savePreview, type Preview } from "./db.ts";
 import { gh, GitHubError, serviceToken } from "./github.ts";
-import { currentToken, detect, orchard, OrchardError } from "./orchard.ts";
+import { currentToken, orchard, OrchardError, RENEW_COMMAND, tokenDaysLeft } from "./orchard.ts";
 
 const NOT_CONNECTED = "Lilypad isn't connected to Orchard yet. It will retry by itself once it is.";
 
@@ -55,11 +55,7 @@ const str = (v: unknown, max = 300) => (typeof v === "string" && v.length <= max
 async function buildSettings(token: string, repo: string, sha: string) {
   const cfg = await repoConfig(token, repo, sha);
   if (cfg?.disabled) return { disabled: true as const };
-  const [owner, name] = repo.split("/");
-  const d = await detect(owner, name).catch((e) => {
-    log("detect failed", repo, (e as Error).message);
-    return {} as Awaited<ReturnType<typeof detect>>;
-  });
+  const d = await detectFromRepo(token, repo, sha, cfg?.rootDirectory);
   const env: { key: string; value: string }[] = [];
   for (const e of d.env ?? []) env.push({ key: e.key, value: e.value });
   for (const [k, v] of Object.entries(cfg?.env ?? {})) {
@@ -88,10 +84,46 @@ async function buildSettings(token: string, repo: string, sha: string) {
   };
 }
 
+// Orchard's own detection is an account route our project token can't use, so
+// look at the repo: a Dockerfile means a Dockerfile build (port from EXPOSE),
+// anything else goes to Railpack, which detects the framework when it builds.
+type Detected = { buildType?: "railpack" | "dockerfile"; dockerfilePath?: string; rootDirectory?: string | null; ports?: number[]; env?: { key: string; value: string }[]; buildCommand?: null; installCommand?: null; startCommand?: null; outputDirectory?: null };
+async function detectFromRepo(token: string, repo: string, sha: string, rootDirectory?: string): Promise<Detected> {
+  const dir = rootDirectory ? rootDirectory.replace(/^\/+|\/+$/g, "") + "/" : "";
+  const read = async (path: string) => {
+    try {
+      const f = await gh<{ content: string }>(token, "GET", `/repos/${repo}/contents/${dir}${path}?ref=${sha}`);
+      return Buffer.from(f.content, "base64").toString("utf8");
+    } catch {
+      return null;
+    }
+  };
+  const dockerfile = await read("Dockerfile");
+  if (dockerfile) {
+    const port = Number(dockerfile.match(/^\s*EXPOSE\s+(\d+)/im)?.[1] ?? 8080);
+    return { buildType: "dockerfile", dockerfilePath: `${dir}Dockerfile`, rootDirectory: null, ports: [port] };
+  }
+  const pkg = await read("package.json");
+  let port = 3000;
+  if (pkg) {
+    try {
+      const deps = { ...JSON.parse(pkg).dependencies, ...JSON.parse(pkg).devDependencies };
+      if (deps.vite && !deps.next) port = 4173;
+    } catch {}
+  }
+  return { buildType: "railpack", rootDirectory: rootDirectory ?? null, ports: [port] };
+}
+
+function tokenWarning(): string {
+  const days = tokenDaysLeft();
+  if (days === null || days > 14) return "";
+  return `\n\n> [!WARNING]\n> Lilypad's Orchard token expires in about ${Math.max(days, 0)} day(s). The repo owner can renew it with:\n> \`${RENEW_COMMAND}\``;
+}
+
 // ---------- PR comment ----------
 async function upsertComment(token: string, repo: string, number: number, body: string) {
   const bot = `${getCredentials()?.slug}[bot]`;
-  const full = `${body}\n${MARKER}`;
+  const full = `${body}${tokenWarning()}\n${MARKER}`;
   for (let page = 1; page <= 10; page++) {
     const list: any[] = await gh(token, "GET", `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
     const mine = list.find((c) => c.user?.login === bot && String(c.body).includes(MARKER));

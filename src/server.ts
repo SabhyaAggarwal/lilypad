@@ -6,7 +6,8 @@ import { config } from "./config.ts";
 import { audit, claimDelivery, getCredentials, kvGet, kvSet, listPreviews, saveCredentials } from "./db.ts";
 import { verifySignature } from "./github.ts";
 import { checkBuilding, handlePullRequest, reconcileClosed } from "./previews.ts";
-import { rotateIfNeeded } from "./orchard.ts";
+import { tokenDaysLeft } from "./orchard.ts";
+import { redeliverFailed } from "./redeliver.ts";
 
 const app = new Hono();
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
@@ -144,6 +145,10 @@ const every = (ms: number, name: string, fn: () => Promise<unknown>) => {
 };
 every(15_000, "build check", checkBuilding);
 every(2 * 60_000, "reconcile", reconcileClosed);
-every(12 * 3600_000, "token rotation", async () => log("token rotation:", await rotateIfNeeded()));
+every(12 * 3600_000, "token age", async () => log("orchard token days left (approx):", tokenDaysLeft()));
+every(5 * 60_000, "redeliver", async () => {
+  const n = await redeliverFailed();
+  if (n) log("redelivered", n, "failed webhook(s)");
+});
 
 serve({ fetch: app.fetch, port: config.port }, () => log(`${config.appName} listening on :${config.port} (${config.publicUrl})`));
