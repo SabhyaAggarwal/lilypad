@@ -7,7 +7,6 @@ import { audit, claimDelivery, getCredentials, kvGet, kvSet, listPreviews, saveC
 import { verifySignature } from "./github.ts";
 import { checkBuilding, handlePullRequest, reconcileClosed, sleepIdle, wake } from "./previews.ts";
 import { tokenDaysLeft } from "./orchard.ts";
-import { autoscale } from "./autoscale.ts";
 import { redeliverFailed } from "./redeliver.ts";
 
 const app = new Hono();
@@ -189,7 +188,6 @@ const every = (ms: number, name: string, fn: () => Promise<unknown>) => {
 every(15_000, "build check", checkBuilding);
 every(2 * 60_000, "reconcile", reconcileClosed);
 every(5 * 60_000, "sleep idle", sleepIdle);
-every(2 * 60_000, "autoscale", autoscale);
 every(12 * 3600_000, "token age", async () => log("orchard token days left (approx):", tokenDaysLeft()));
 every(5 * 60_000, "redeliver", async () => {
   const n = await redeliverFailed();
