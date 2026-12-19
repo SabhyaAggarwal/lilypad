@@ -40,12 +40,12 @@ async function productionDeployment(repo: string): Promise<any | null> {
   return matches.find((d) => ["main", "master"].includes(d.githubBranch)) ?? matches[0] ?? null;
 }
 
-async function readSecrets(deploymentId: string, keys: string[]): Promise<Record<string, string>> {
+async function readSecrets(deploymentId: string, namespace: string, keys: string[]): Promise<Record<string, string>> {
   if (!keys.length) return {};
-  const pod = items(await prod("GET", `/deployments/${deploymentId}/pods`)).find((p) => (p.status ?? p.phase) === "Running");
+  const pod = items(await prod("GET", `/deployments/${deploymentId}/pods`)).find((p) => p.phase === "Running" && (p.status === "ready" || p.ready === true));
   if (!pod?.name) throw new Error("no running production pod to read secrets from");
   const script = keys.map((k) => `printf '%s=' ${k}; printenv ${k} | base64 | tr -d '\\n'; echo`).join("; ");
-  const r = await prod("POST", `/pods/${encodeURIComponent(pod.name)}/exec`, { namespace: pod.namespace, command: script, timeoutMs: 15000 });
+  const r = await prod("POST", `/pods/${encodeURIComponent(pod.name)}/exec`, { namespace: pod.namespace ?? namespace, command: script, timeoutMs: 15000 });
   const out: Record<string, string> = {};
   for (const line of String(r?.stdout ?? "").split("\n")) {
     const i = line.indexOf("=");
@@ -65,9 +65,10 @@ export async function productionEnv(repo: string): Promise<{ env: EnvVar[]; sour
       const d = await productionDeployment(repo);
       if (d) {
         source = d.id;
-        const vars = ((await prod("GET", `/deployments/${d.id}`))?.envVars ?? []).filter((v) => KEY.test(v.key));
+        const full = await prod("GET", `/deployments/${d.id}`);
+        const vars = (full?.envVars ?? []).filter((v) => KEY.test(v.key));
         const needed = vars.filter((v) => v.secret && !(v.key in overrides)).map((v) => v.key);
-        const secrets = await readSecrets(d.id, needed).catch((e) => {
+        const secrets = await readSecrets(d.id, full?.namespace ?? "", needed).catch((e) => {
           log("production secrets unreadable", repo, (e as Error).message);
           return {} as Record<string, string>;
         });
