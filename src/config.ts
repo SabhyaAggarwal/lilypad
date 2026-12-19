@@ -46,5 +46,16 @@ export const config = {
   maxPreviews: Number(process.env.MAX_PREVIEWS ?? 25),
   buildTimeoutMinutes: Number(process.env.BUILD_TIMEOUT_MINUTES ?? 40),
   // Rotate the Orchard token when it has fewer days than this left.
+  // Read+exec token for production projects: previews copy that repo's production env.
+  prodOrchardToken: process.env.PROD_ORCHARD_TOKEN ?? "",
+  // {"owner/repo": {"KEY": "value"}} applied over the production env, e.g. a preview DATABASE_URL.
+  previewEnvOverrides: (() => {
+    try {
+      const raw = JSON.parse(process.env.PREVIEW_ENV_OVERRIDES ?? "{}");
+      return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.toLowerCase(), v])) as Record<string, Record<string, string>>;
+    } catch {
+      return {} as Record<string, Record<string, string>>;
+    }
+  })(),
   rotateDaysBefore: Number(process.env.ROTATE_DAYS_BEFORE ?? 30),
 };

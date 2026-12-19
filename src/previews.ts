@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { config } from "./config.ts";
 import { audit, getCredentials, getPreview, lastActive, listPreviews, now, previewKey, savePreview, touch, type Preview } from "./db.ts";
 import { gh, GitHubError, serviceToken } from "./github.ts";
+import { productionEnv } from "./prodenv.ts";
 import { currentToken, orchard, OrchardError, RENEW_COMMAND, tokenDaysLeft } from "./orchard.ts";
 
 const NOT_CONNECTED = "Lilypad isn't connected to Orchard yet. It will retry by itself once it is.";
@@ -56,8 +57,9 @@ async function buildSettings(token: string, repo: string, sha: string) {
   const cfg = await repoConfig(token, repo, sha);
   if (cfg?.disabled) return { disabled: true as const };
   const d = await detectFromRepo(token, repo, sha, cfg?.rootDirectory);
-  const env: { key: string; value: string }[] = [];
-  for (const e of d.env ?? []) env.push({ key: e.key, value: e.value });
+  const prod = await productionEnv(repo);
+  const env: { key: string; value: string; secret?: boolean }[] = [...prod.env];
+  for (const e of d.env ?? []) if (!env.some((x) => x.key === e.key)) env.push({ key: e.key, value: e.value });
   for (const [k, v] of Object.entries(cfg?.env ?? {})) {
     if (/^[A-Z_][A-Z0-9_]{0,100}$/.test(k) && typeof v === "string" && v.length < 2000) {
       const i = env.findIndex((x) => x.key === k);
@@ -79,8 +81,9 @@ async function buildSettings(token: string, repo: string, sha: string) {
       installCommand: str(cfg?.installCommand) ?? d.installCommand ?? null,
       startCommand: str(cfg?.startCommand) ?? d.startCommand ?? null,
       outputDirectory: str(cfg?.outputDirectory) ?? d.outputDirectory ?? null,
-      env: env.map((e) => ({ ...e, secret: false })),
+      env: env.map((e) => ({ ...e, secret: Boolean(e.secret) })),
     },
+    missing: prod.missing,
   };
 }
 
@@ -318,6 +321,7 @@ export async function upsertPreview(repo: string, installationId: number, pr: an
       // Re-detect every push: a PR can add or drop a Dockerfile after its
       // preview was created.
       await syncBuildConfig(p.deploymentId, settings.body);
+      await orchard("PUT", `/deployments/${p.deploymentId}/env`, { env: settings.body.env }).catch((e) => log("preview env sync failed", (e as Error).message));
       await orchard("POST", `/deployments/${p.deploymentId}/rebuild`);
       audit("preview rebuild", p.key, p.headSha.slice(0, 7));
     }
